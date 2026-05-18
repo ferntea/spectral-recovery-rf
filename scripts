@@ -1,0 +1,306 @@
+# ==============================================================================
+# Spectral Reflectance Recovery for Acid Dye Mixtures on Wool (Random Forest)
+# Repository: https://github.com/yourusername/spectral-recovery-rf
+# Input Data  : data/raw/dye_data_public_anonymized.xlsx
+# This script generates manuscript figures & tables from pre-trained results.
+# Dependencies: Python 3.11+, numpy, pandas, scikit-learn, colour-science, matplotlib
+# ==============================================================================
+import os
+import json
+import glob
+import numpy as np
+import matplotlib.pyplot as plt
+import colour
+import joblib
+
+# ================= CONFIGURATION =================
+OUTPUT_DIR = "evaluation_results_3pct_threshold"
+RESULTS_PREFIX = "results_threshold_3pct"
+MODEL_DIR = "rf_models_threshold_3pct"
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+WAVELENGTHS = np.arange(400, 701, 20)
+cmfs = colour.MSDS_CMFS['CIE 1931 2 Degree Standard Observer']
+illuminant = colour.SDS_ILLUMINANTS['D65']
+x_bar = np.array([cmfs[w][0] for w in WAVELENGTHS])
+y_bar = np.array([cmfs[w][1] for w in WAVELENGTHS])
+z_bar = np.array([cmfs[w][2] for w in WAVELENGTHS])
+E = np.array([illuminant[w] for w in WAVELENGTHS])
+
+def reflectance_to_Lab_no_interp(reflectance):
+    """Compute Lab from 16-point reflectance without interpolation."""
+    R = np.clip(reflectance, 0, 1)
+    X = np.trapezoid(E * R * x_bar, WAVELENGTHS)
+    Y = np.trapezoid(E * R * y_bar, WAVELENGTHS)
+    Z = np.trapezoid(E * R * z_bar, WAVELENGTHS)
+    X_white = np.trapezoid(E * x_bar, WAVELENGTHS)
+    Y_white = np.trapezoid(E * y_bar, WAVELENGTHS)
+    Z_white = np.trapezoid(E * z_bar, WAVELENGTHS)
+    X_n = X / X_white * 100
+    Y_n = Y / Y_white * 100
+    Z_n = Z / Z_white * 100
+    XYZ = np.clip([X_n, Y_n, Z_n], 0, 100)
+    Lab = colour.XYZ_to_Lab(XYZ)
+    Lab[0] = np.clip(Lab[0], 0, 100)
+    return Lab
+
+def classify_color_region(Lab):
+    """Assign color region based on CIELAB hue angle and chroma."""
+    L, a, b = Lab
+    C = np.sqrt(a**2 + b**2)
+    h = np.arctan2(b, a) * 180 / np.pi
+    if h < 0: h += 360
+    
+    if C < 10: return 'Neutral'
+    if 330 <= h or h < 30: return 'Red'
+    if 30 <= h < 90: return 'Yellow'  # Covers Orange-Yellow range
+    if 90 <= h < 150: return 'Green'
+    if 150 <= h < 210: return 'Cyan'
+    if 210 <= h < 270: return 'Blue'
+    return 'Magenta'
+
+# =====================================================
+# 1. LOAD EXISTING RESULTS & COMPUTE MISSING REGIONS
+# =====================================================
+print("📥 Loading existing 3% threshold results...")
+y_true = np.load(f"{RESULTS_PREFIX}_y_test_true.npy")
+y_pred = np.load(f"{RESULTS_PREFIX}_y_test_pred.npy")
+
+# Load region files or compute if missing
+region_npy = f"{RESULTS_PREFIX}_regions_test.npy"
+region_json = f"{RESULTS_PREFIX}_region_metrics.json"
+
+if os.path.exists(region_npy) and os.path.exists(region_json):
+    regions_test = np.load(region_npy)
+    with open(region_json, "r") as f:
+        region_metrics = json.load(f)
+    print("✅ Loaded pre-saved region files.")
+else:
+    print("⚙️  Region files not found. Computing color regions and metrics from scratch...")
+    regions_test = np.array([classify_color_region(reflectance_to_Lab_no_interp(r)) for r in y_true])
+    
+    region_metrics = {}
+    unique_regs = np.unique(regions_test)
+    for reg in unique_regs:
+        mask = regions_test == reg
+        y_t, y_p = y_true[mask], y_pred[mask]
+        rmse = np.sqrt(np.mean((y_t - y_p)**2))
+        ss_res = np.sum((y_t - y_p)**2)
+        ss_tot = np.sum((y_t - np.mean(y_t, axis=0))**2)
+        r2 = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
+        region_metrics[reg] = {'RMSE': float(rmse), 'R2': float(r2), 'count': int(np.sum(mask))}
+
+res = np.load(f"{RESULTS_PREFIX}.npy", allow_pickle=True).item()
+wl_metrics = np.load(f"{RESULTS_PREFIX}_wavelength_metrics.npy", allow_pickle=True)
+print(f"✅ Loaded {len(y_true)} test samples.")
+
+# =====================================================
+# 2. COMPUTE ΔE*₀₀ AND COLOR DATA
+# =====================================================
+print("📐 Computing CIEDE2000 color differences...")
+delta_E = np.array([
+    colour.difference.delta_E_CIE2000(
+        reflectance_to_Lab_no_interp(y_true[i]), 
+        reflectance_to_Lab_no_interp(y_pred[i])
+    ) for i in range(len(y_true))
+])
+
+print("🎨 Computing L*, C*, Hue for sample selection...")
+Lab_all = np.array([reflectance_to_Lab_no_interp(r) for r in y_true])
+L_values = np.clip(Lab_all[:, 0], 0, 100)
+a_true = Lab_all[:, 1]
+b_true = Lab_all[:, 2]
+C_values = np.clip(np.sqrt(a_true**2 + b_true**2), 0, 130)
+hue_test = np.arctan2(b_true, a_true) * 180 / np.pi
+hue_test = np.where(hue_test < 0, hue_test + 360, hue_test)
+
+print(f"   Mean ΔE: {delta_E.mean():.3f} | Median: {np.median(delta_E):.3f}")
+
+# =====================================================
+# FIGURE 3: Feature Importance (Normalized & Sorted)
+# =====================================================
+print("📊 Generating Figure 3: Feature Importance...")
+model_files = sorted(glob.glob(os.path.join(MODEL_DIR, "*.pkl")))
+if not model_files:
+    print("⚠️  Warning: No .pkl files found. Skipping Figure 3.")
+else:
+    feature_names = [
+        "R", "G", "B", "R/(G+ε)", "G/(B+ε)", "B/(R+ε)",
+        "R+G+B", "R−G", "G−B", "(R+G)/2−B", "√(R²+G²+B²)",
+        "R/(Σ+ε)", "G/(Σ+ε)", "B/(Σ+ε)", "arctan2(G−R, B−G)"
+    ]
+
+    all_imp = [joblib.load(f).feature_importances_ for f in model_files]
+    mean_imp = np.mean(all_imp, axis=0)
+    mean_imp = mean_imp / mean_imp.sum()  # Normalize to 1.0
+
+    sorted_idx = np.argsort(mean_imp)[::-1]
+    sorted_features = [feature_names[i] for i in sorted_idx]
+    sorted_importance = mean_imp[sorted_idx]
+
+    plt.figure(figsize=(3.5, 4.0), dpi=400, facecolor='white')
+    ax = plt.gca()
+    ax.set_facecolor('white')
+
+    y_pos = np.arange(len(sorted_features))[::-1]
+    colors = plt.cm.Blues(np.linspace(0.4, 0.9, len(sorted_features)))
+
+    bars = ax.barh(y_pos, sorted_importance, color=colors, edgecolor='black', linewidth=0.5, height=0.7)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(sorted_features, fontsize=7)
+    ax.set_xlabel("Normalized Importance", fontsize=8)
+    ax.set_title("Feature Importance (Random Forest)", fontsize=9, pad=6)
+    ax.grid(axis='x', linestyle=':', alpha=0.4, linewidth=0.3)
+    ax.tick_params(axis='x', labelsize=7)
+    ax.set_xlim(0, sorted_importance.max() * 1.20)
+
+    for bar, val in zip(bars, sorted_importance):
+        ax.text(val + 0.005, bar.get_y() + bar.get_height()/2, f"{val:.3f}", va='center', fontsize=6, color='black')
+
+    for idx in [0, 1, 2]:
+        bars[idx].set_edgecolor('red')
+        bars[idx].set_linewidth(1.2)
+
+    plt.tight_layout(pad=0.6)
+    plt.savefig(f"{OUTPUT_DIR}/Figure3_feature_importance.png", dpi=400, bbox_inches='tight', facecolor='white')
+    plt.close()
+    print("✅ Saved: Figure3_feature_importance.png")
+
+# =====================================================
+# FIGURE 4: Box Plot of ΔE by Color Region (Manuscript Figure 4)
+# =====================================================
+print("📊 Generating Figure 4: Box Plot of ΔE by Color Region...")
+
+region_de_data = {}
+for region in np.unique(regions_test):
+    mask = (regions_test == region)
+    region_de_data[region] = delta_E[mask]
+
+ordered_regions = sorted(region_de_data.keys(), key=lambda r: np.median(region_de_data[r]))
+
+plt.figure(figsize=(3.5, 3.8), dpi=400, facecolor='white')
+ax = plt.gca()
+ax.set_facecolor('white')
+
+bplot = ax.boxplot([region_de_data[r] for r in ordered_regions], 
+                   patch_artist=True, widths=0.6, showfliers=False,
+                   medianprops=dict(color='black', linewidth=1),
+                   boxprops=dict(linewidth=0.8),
+                   whiskerprops=dict(linewidth=0.8),
+                   capprops=dict(linewidth=0.8))
+
+region_colors = {
+    'Red': '#FF6B6B', 'Yellow': '#FFD93D', 'Green': '#6BCF7F',
+    'Blue': '#4D96FF', 'Cyan': '#6BCFCC', 'Magenta': '#C65DB3', 'Neutral': '#95A5A6'
+}
+for i, (region, patch) in enumerate(zip(ordered_regions, bplot['boxes'])):
+    patch.set_facecolor(region_colors.get(region, '#95A5A6'))
+    patch.set_alpha(0.85)
+    patch.set_linewidth(0.5)
+
+ax.set_xlabel("Color Region", fontsize=8)
+ax.set_ylabel("ΔE*₀₀", fontsize=8)
+ax.set_title("Color Difference by Region", fontsize=9, pad=6)
+ax.grid(axis='y', linestyle=':', alpha=0.4, linewidth=0.3)
+ax.set_xticklabels(ordered_regions, rotation=45, ha='right', fontsize=7)
+ax.tick_params(axis='y', labelsize=7)
+
+ax.axhline(y=1.0, color='gray', linestyle='--', linewidth=0.6, alpha=0.7, label='ΔE = 1 (JND)')
+ax.axhline(y=2.0, color='gray', linestyle=':', linewidth=0.6, alpha=0.7, label='ΔE = 2 (Industrial)')
+ax.legend(fontsize=6, loc='upper right', frameon=True, framealpha=0.9, handlelength=1)
+
+plt.tight_layout(pad=0.6)
+plt.savefig(f"{OUTPUT_DIR}/Figure4_deltaE_boxplot_by_region.png", dpi=400, bbox_inches='tight', facecolor='white')
+plt.close()
+print("✅ Saved: Figure4_deltaE_boxplot_by_region.png")
+
+# =====================================================
+# FIGURE 5: 3x3 Grid of Spectral Reconstructions
+# =====================================================
+print("📊 Generating Figure 5: 3x3 Spectral Reconstruction Grid...")
+
+target_regions = {
+    'Red': lambda h, c: ((0 <= h < 30) or (330 <= h <= 360)) and c >= 10,
+    'Orange': lambda h, c: (30 <= h < 60) and c >= 10,
+    'Yellow': lambda h, c: (60 <= h < 90) and c >= 10,
+    'Green': lambda h, c: (90 <= h < 150) and c >= 10,
+    'Blue': lambda h, c: (210 <= h < 270) and c >= 10,
+    'Purple': lambda h, c: (270 <= h < 330) and c >= 10,
+    'Neutral': lambda h, c: c < 10
+}
+
+best_idx = np.argmin(delta_E)
+worst_idx = np.argmax(delta_E)
+
+selected_indices = [best_idx, worst_idx]
+region_titles = ["Best Overall", "Worst Overall"]
+
+for region_name, region_condition in target_regions.items():
+    region_mask = np.array([region_condition(h, c) for h, c in zip(hue_test, C_values)])
+    valid_mask = (delta_E > delta_E[best_idx]) & (delta_E < delta_E[worst_idx])
+    combined_mask = region_mask & valid_mask
+    
+    if np.any(combined_mask):
+        region_de = delta_E[combined_mask]
+        median_de = np.median(region_de)
+        region_indices = np.where(combined_mask)[0]
+        closest_to_median = region_indices[np.argmin(np.abs(region_de - median_de))]
+        selected_indices.append(closest_to_median)
+        region_titles.append(f"{region_name}")
+    elif np.any(region_mask):
+        selected_indices.append(np.where(region_mask)[0][0])
+        region_titles.append(f"{region_name}")
+
+if len(selected_indices) > 9:
+    selected_indices = selected_indices[:9]
+    region_titles = region_titles[:9]
+
+plt.figure(figsize=(15, 12))
+for i, idx in enumerate(selected_indices):
+    plt.subplot(3, 3, i+1)
+    plt.plot(WAVELENGTHS, y_true[idx], 'o-', label='True', color='black', linewidth=2)
+    plt.plot(WAVELENGTHS, y_pred[idx], 's--', label='Predicted', color='red', linewidth=2)
+    plt.title(f"{region_titles[i]} (ΔE={delta_E[idx]:.3f})", fontsize=10)
+    plt.xlabel("Wavelength (nm)")
+    plt.ylabel("Reflectance")
+    plt.ylim(-0.05, 1.05)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    if i == 0: plt.legend()
+
+plt.tight_layout()
+plt.savefig(f"{OUTPUT_DIR}/Figure5_spectral_reconstruction_9_samples.png", dpi=400, bbox_inches='tight')
+plt.close()
+print("✅ Saved: Figure5_spectral_reconstruction_9_samples.png")
+
+# =====================================================
+# TABLES 1 & 3
+# =====================================================
+print("📋 Generating Tables...")
+
+with open(f"{OUTPUT_DIR}/Table1_overall_metrics.txt", "w", encoding="utf-8") as f:
+    f.write("Table 1. Random Forest Performance (3% Threshold, n=7,808)\n")
+    f.write("="*50 + "\n")
+    f.write(f"RMSE (Reflectance) : {res['rmse']:.4f}\n")
+    f.write(f"R² (Overall)       : {res['r2']:.4f}\n")
+    f.write(f"Mean ΔE*₀₀         : {delta_E.mean():.3f}\n")
+    f.write(f"Median ΔE*₀₀       : {np.median(delta_E):.3f}\n")
+    f.write(f"% Samples ΔE < 1   : {np.mean(delta_E < 1)*100:.1f}%\n")
+    f.write(f"% Samples ΔE < 2   : {np.mean(delta_E < 2)*100:.1f}%\n")
+    f.write("="*50 + "\n")
+
+with open(f"{OUTPUT_DIR}/Table3_region_metrics.txt", "w", encoding="utf-8") as f:
+    f.write("Table 3. Region-Specific Metrics (3% Threshold)\n")
+    f.write("="*45 + "\n")
+    f.write(f"{'Region':<12} {'RMSE':<8} {'R²':<8} {'Count':<8}\n")
+    f.write("-"*45 + "\n")
+    for reg in ['Red', 'Yellow', 'Green', 'Blue', 'Cyan', 'Magenta', 'Neutral']:
+        if reg in region_metrics:
+            met = region_metrics[reg]
+            f.write(f"{reg:<12} {met['RMSE']:<8.4f} {met['R2']:<8.4f} {met['count']:<8}\n")
+    f.write("="*45 + "\n")
+
+print("✅ Saved: Table1_overall_metrics.txt")
+print("✅ Saved: Table3_region_metrics.txt")
+
+print("\n🎉 All manuscript outputs generated successfully in:", OUTPUT_DIR)

@@ -1,0 +1,10 @@
+evaluation_results_*/
+data/results/
+data/models/
+*.npy
+*.pkl
+*.joblib
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
